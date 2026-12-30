@@ -12,6 +12,7 @@ final class EmbeddingWorker: SearchModel, @unchecked Sendable {
     private var process: Process?
     private var input: FileHandle?
     private var output: FileHandle?
+    private var readBuffer = Data()
     private let requestLock = NSLock()
     private let processLock = NSLock()
 
@@ -79,6 +80,7 @@ final class EmbeddingWorker: SearchModel, @unchecked Sendable {
         process = nil
         input = nil
         output = nil
+        readBuffer.removeAll(keepingCapacity: false)
     }
 
     private func request<Result: Decodable>(
@@ -162,6 +164,7 @@ final class EmbeddingWorker: SearchModel, @unchecked Sendable {
         self.process = process
         input = inputPipe.fileHandleForWriting
         output = outputPipe.fileHandleForReading
+        readBuffer.removeAll(keepingCapacity: false)
     }
 
     private static var appResources: URL? {
@@ -181,15 +184,22 @@ final class EmbeddingWorker: SearchModel, @unchecked Sendable {
         guard let output else {
             throw EmbeddingWorkerError.invalidResponse
         }
-        var data = Data()
+        if let newlineIndex = readBuffer.firstIndex(of: 0x0A) {
+            let line = Data(readBuffer[..<newlineIndex])
+            readBuffer.removeSubrange(...newlineIndex)
+            return line
+        }
         while true {
-            guard let byte = try output.read(upToCount: 1), !byte.isEmpty else {
+            guard let chunk = try output.read(upToCount: 65536), !chunk.isEmpty else {
                 throw EmbeddingWorkerError.ended
             }
-            if byte[0] == 0x0A {
-                return data
+            if let newlineIndex = chunk.firstIndex(of: 0x0A) {
+                readBuffer.append(chunk[..<newlineIndex])
+                let line = readBuffer
+                readBuffer = Data(chunk[chunk.index(after: newlineIndex)...])
+                return line
             }
-            data.append(byte)
+            readBuffer.append(chunk)
         }
     }
 }

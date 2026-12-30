@@ -431,15 +431,15 @@ def inferred_title(document, pages, path):
 
 
 def extract_title(path):
-    document = fitz.open(path)
-    if document.page_count == 0:
-        return file_title(path)
-    blocks = []
-    for block in document[0].get_text("blocks", sort=False):
-        _, _, _, _, text, _, block_type = block
-        if block_type == 0:
-            blocks.append({"text": text, "margin": False})
-    return inferred_title(document, [blocks], path)
+    with fitz.open(path) as document:
+        if document.page_count == 0:
+            return file_title(path)
+        blocks = []
+        for block in document[0].get_text("blocks", sort=False):
+            _, _, _, _, text, _, block_type = block
+            if block_type == 0:
+                blocks.append({"text": text, "margin": False})
+        return inferred_title(document, [blocks], path)
 
 
 ABSTRACT_END = re.compile(
@@ -498,61 +498,67 @@ def extract_abstract(path):
 
 
 def extract_pdf(path):
-    document = fitz.open(path)
-    pages = []
-    margin_counts = {}
+    with fitz.open(path) as document:
+        if document.page_count == 0:
+            return {
+                "title": file_title(path),
+                "abstract": "",
+                "body": "",
+            }
+        pages = []
+        margin_counts = {}
 
-    for page in document:
-        blocks = []
-        for block in page.get_text("blocks", sort=False):
-            x0, y0, x1, y1, text, _, block_type = block
-            if block_type != 0:
-                continue
-            is_margin = (
-                y1 <= page.rect.height * 0.08
-                or y0 >= page.rect.height * 0.92
-            )
-            row = {"text": text, "margin": is_margin}
-            blocks.append(row)
-            if is_margin:
-                canonical = canonical_margin(text)
-                if canonical:
-                    margin_counts[canonical] = margin_counts.get(canonical, 0) + 1
-        pages.append(blocks)
+        for page in document:
+            blocks = []
+            for block in page.get_text("blocks", sort=False):
+                x0, y0, x1, y1, text, _, block_type = block
+                if block_type != 0:
+                    continue
+                is_margin = (
+                    y1 <= page.rect.height * 0.08
+                    or y0 >= page.rect.height * 0.92
+                )
+                row = {"text": text, "margin": is_margin}
+                blocks.append(row)
+                if is_margin:
+                    canonical = canonical_margin(text)
+                    if canonical:
+                        margin_counts[canonical] = margin_counts.get(canonical, 0) + 1
+            pages.append(blocks)
 
-    threshold = max(3, math.ceil(len(pages) * 0.2))
-    repeated_margins = {
-        text
-        for text, count in margin_counts.items()
-        if count >= threshold
-    }
-    body_blocks = []
-    for page in pages:
-        for block in page:
-            canonical = canonical_margin(block["text"])
-            digits = re.sub(r"\s+", "", block["text"])
-            if block["margin"] and (
-                canonical in repeated_margins
-                or digits.isdigit()
-            ):
-                continue
-            text = normalized_block(block["text"])
-            if text:
-                body_blocks.append(text)
+        threshold = max(3, math.ceil(len(pages) * 0.2))
+        repeated_margins = {
+            text
+            for text, count in margin_counts.items()
+            if count >= threshold
+        }
+        body_blocks = []
+        for page in pages:
+            for block in page:
+                canonical = canonical_margin(block["text"])
+                digits = re.sub(r"\s+", "", block["text"])
+                if block["margin"] and (
+                    canonical in repeated_margins
+                    or digits.isdigit()
+                ):
+                    continue
+                text = normalized_block(block["text"])
+                if text:
+                    body_blocks.append(text)
 
-    text = " ".join(body_blocks)
-    title = inferred_title(document, pages, path)
-    abstract = abstract_from(text, pages[0])
-    introduction = re.search(
-        r"(?i)\b(?:1[.\s]+)?introduction\b",
-        text,
-    )
-    body = text[introduction.start():] if introduction else text
-    return {
-        "title": title,
-        "abstract": abstract,
-        "body": body,
-    }
+        text = " ".join(body_blocks)
+        title = inferred_title(document, pages, path)
+        abstract = abstract_from(text, pages[0])
+        introduction = re.search(
+            r"(?i)\b(?:1[.\s]+)?introduction\b",
+            text,
+        )
+        body = text[introduction.start():] if introduction else text
+        return {
+            "title": title,
+            "abstract": abstract,
+            "body": body,
+        }
 
 
 if __name__ == "__main__":

@@ -8,10 +8,15 @@ actor IndexDatabase {
         let databaseURL = try url ?? Self.defaultURL()
         var handle: OpaquePointer?
         guard sqlite3_open(databaseURL.path, &handle) == SQLITE_OK, let handle else {
-            throw DatabaseError.open
+            let message = handle.map(Self.lastErrorMessage) ?? "SQLite open failed"
+            if let handle {
+                sqlite3_close(handle)
+            }
+            throw DatabaseError.open(message)
         }
         database = handle
         try Self.execute(database, sql: """
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS documents (
@@ -116,12 +121,19 @@ actor IndexDatabase {
     }
 
     func rebuild() throws {
-        try Self.execute(database, sql: """
-            DELETE FROM search_text;
-            DELETE FROM locations;
-            DELETE FROM chunks;
-            DELETE FROM documents;
-            """)
+        try Self.execute(database, sql: "BEGIN IMMEDIATE")
+        do {
+            try Self.execute(database, sql: """
+                DELETE FROM search_text;
+                DELETE FROM locations;
+                DELETE FROM chunks;
+                DELETE FROM documents;
+                """)
+            try Self.execute(database, sql: "COMMIT")
+        } catch {
+            try? Self.execute(database, sql: "ROLLBACK")
+            throw error
+        }
     }
 
     func documentCount() throws -> Int {
@@ -359,20 +371,20 @@ actor IndexDatabase {
         try prepare(sql, into: &statement)
         defer { sqlite3_finalize(statement) }
         guard sqlite3_step(statement) == SQLITE_ROW else {
-            throw DatabaseError.step
+            throw DatabaseError.step(Self.lastErrorMessage(database))
         }
         return Int(sqlite3_column_int64(statement, 0))
     }
 
     private func prepare(_ sql: String, into statement: inout OpaquePointer?) throws {
         guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
-            throw DatabaseError.prepare
+            throw DatabaseError.prepare(Self.lastErrorMessage(database))
         }
     }
 
     private func step(_ statement: OpaquePointer?) throws {
         guard sqlite3_step(statement) == SQLITE_DONE else {
-            throw DatabaseError.step
+            throw DatabaseError.step(Self.lastErrorMessage(database))
         }
     }
 
@@ -383,7 +395,7 @@ actor IndexDatabase {
         case SQLITE_DONE:
             false
         default:
-            throw DatabaseError.step
+            throw DatabaseError.step(Self.lastErrorMessage(database))
         }
     }
 
@@ -408,7 +420,10 @@ actor IndexDatabase {
     }
 
     private func text(_ statement: OpaquePointer?, _ index: Int32) -> String {
-        String(cString: sqlite3_column_text(statement, index))
+        guard let cString = sqlite3_column_text(statement, index) else {
+            return ""
+        }
+        return String(cString: cString)
     }
 
     private func floats(_ statement: OpaquePointer?, _ index: Int32) -> [Float] {
@@ -440,8 +455,15 @@ actor IndexDatabase {
 
     private static func execute(_ database: OpaquePointer, sql: String) throws {
         guard sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK else {
-            throw DatabaseError.execute
+            throw DatabaseError.execute(lastErrorMessage(database))
         }
+    }
+
+    private static func lastErrorMessage(_ database: OpaquePointer) -> String {
+        guard let cString = sqlite3_errmsg(database) else {
+            return "Unknown SQLite error"
+        }
+        return String(cString: cString)
     }
 
     private static let transient = unsafeBitCast(
@@ -479,9 +501,22 @@ private struct LocationValue: Equatable {
     let byteCount: Int64
 }
 
-private enum DatabaseError: Error {
-    case open
-    case prepare
-    case step
-    case execute
+private enum DatabaseError: LocalizedError {
+    case open(String)
+    case prepare(String)
+    case step(String)
+    case execute(String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .open(message):
+            "SQLite open failed: \(message)"
+        case let .prepare(message):
+            "SQLite prepare failed: \(message)"
+        case let .step(message):
+            "SQLite step failed: \(message)"
+        case let .execute(message):
+            "SQLite execute failed: \(message)"
+        }
+    }
 }
